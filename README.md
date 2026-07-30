@@ -12,8 +12,7 @@ networking stack wired all the way through to outbound internet access.
 I'd used containers for years without being able to answer "but what
 actually stops the contained process from just... not being contained?"
 in any more depth than "namespaces, I think?" So I picked a well-known
-literate-programming reference — Lizzie Dixon's ["Linux containers in 500
-lines of code"](https://blog.lizzie.io/linux-containers-in-500-loc.html)
+literate-programming reference — Lizzie Dixon's "Introduction to Linux containers"
 — as a starting skeleton and rebuilt it into something that actually runs
 on a current machine: the original targets a specific 2016-era kernel
 (4.7/4.8) and cgroup v1, both of which are gone from any Linux you'd
