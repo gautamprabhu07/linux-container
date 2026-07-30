@@ -1,0 +1,6 @@
+cat > .gitignore << 'EOF'
+rootfs/
+rootfs-full/
+*.o
+contained
+EOF
