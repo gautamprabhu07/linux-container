@@ -16,6 +16,7 @@ set -euo pipefail
 
 BRIDGE=br0
 BRIDGE_IP=10.200.1.1/24
+SUBNET=10.200.1.0/24
 VETH_HOST=veth-host
 VETH_CONT=veth-cont
 
@@ -110,9 +111,87 @@ echo "=> bringing $VETH_HOST up..."
 # until a container claims it.
 ip link set "$VETH_HOST" up
 
+# --- outbound internet access (IP forwarding + NAT) ------------------------
+
+# Containers only have addresses in $SUBNET, which nothing outside this
+# host knows how to route to. Two things are needed for them to reach the
+# internet: the host must actually forward packets between br0 and its
+# real uplink (off by default), and outbound packets need their source
+# address rewritten to the host's own address on that uplink (NAT/
+# masquerade), since the real internet can't route return traffic back to
+# a private 10.200.1.0/24 address either.
+
+if [[ "$(sysctl -n net.ipv4.ip_forward)" == "1" ]]; then
+	echo "=> net.ipv4.ip_forward already enabled, skipping."
+else
+	echo "=> enabling net.ipv4.ip_forward..."
+	# `sysctl -w net.ipv4.ip_forward=1` flips the kernel from only ever
+	# routing packets addressed to itself, to also forwarding packets
+	# between interfaces (br0 <-> the real uplink) - without this,
+	# container traffic reaches the host and stops there.
+	sysctl -w net.ipv4.ip_forward=1 >/dev/null
+fi
+
+if ! command -v iptables &>/dev/null; then
+	echo "error: iptables not found." >&2
+	echo "       install it with: sudo apt install iptables" >&2
+	echo "       (this host's kernel already supports NAT/masquerade -" >&2
+	echo "       nf_nat and xt_MASQUERADE modules are present under" >&2
+	echo "       /lib/modules/$(uname -r)/ - only the userspace iptables" >&2
+	echo "       command itself is missing)" >&2
+	exit 1
+fi
+
+# `ip route show default` prints this host's current default route, e.g.
+# "default via 192.168.1.1 dev eth0 proto ...". We pull out whatever
+# follows "dev" rather than hardcoding an interface name, since that
+# differs across hosts (and even across WSL2 reboots).
+DEFAULT_IFACE=$(ip route show default 2>/dev/null \
+	| awk '/^default/ {for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+
+if [[ -z "$DEFAULT_IFACE" ]]; then
+	echo "error: couldn't detect a default route/interface (ip route show default)." >&2
+	echo "       NAT needs to know which interface to masquerade outbound traffic through." >&2
+	exit 1
+fi
+echo "=> detected default outbound interface: $DEFAULT_IFACE"
+
+# `iptables -t nat -C ...` ("check") succeeds silently if an identical
+# rule already exists and fails otherwise - the standard way to make an
+# iptables rule idempotent, since -A ("append") would otherwise duplicate
+# it on every re-run.
+if iptables -t nat -C POSTROUTING -s "$SUBNET" -o "$DEFAULT_IFACE" -j MASQUERADE 2>/dev/null; then
+	echo "=> MASQUERADE rule for $SUBNET via $DEFAULT_IFACE already present, skipping."
+else
+	echo "=> adding MASQUERADE rule for $SUBNET via $DEFAULT_IFACE..."
+	# `iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -o <iface> -j
+	# MASQUERADE` rewrites the source address of outbound packets from the
+	# container subnet to the host's own address on $DEFAULT_IFACE as they
+	# leave - "POSTROUTING" meaning this happens after routing has already
+	# decided which interface the packet is leaving through.
+	iptables -t nat -A POSTROUTING -s "$SUBNET" -o "$DEFAULT_IFACE" -j MASQUERADE
+fi
+
+# This isn't a rule we add - just a heads-up. A fresh install's FORWARD
+# chain defaults to ACCEPT, which is all that's needed here, but some
+# setups (Docker Engine's own iptables management, a firewall front-end
+# like ufw) change it to DROP. If that's happened, MASQUERADE above is
+# necessary but not sufficient: packets get dropped in FORWARD before NAT
+# postrouting is ever reached, and this script won't know to fix that for
+# you since doing so could conflict with whatever set the policy that way.
+FORWARD_POLICY=$(iptables -S FORWARD | awk '/^-P FORWARD/ {print $3}')
+if [[ "$FORWARD_POLICY" != "ACCEPT" ]]; then
+	echo "warning: FORWARD chain default policy is $FORWARD_POLICY, not ACCEPT." >&2
+	echo "         container traffic may still be dropped even with the MASQUERADE" >&2
+	echo "         rule in place - check 'iptables -S FORWARD' and whatever set that" >&2
+	echo "         policy (Docker, ufw, etc.) before assuming NAT alone will work." >&2
+fi
+
 echo
 echo "=> done. Current state:"
 for dev in "$BRIDGE" "$VETH_HOST" "$VETH_CONT"; do
 	ip -brief link show "$dev"
 done
 ip -brief addr show dev "$BRIDGE"
+echo "net.ipv4.ip_forward = $(sysctl -n net.ipv4.ip_forward)"
+iptables -t nat -S POSTROUTING
