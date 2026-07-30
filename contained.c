@@ -350,6 +350,132 @@ int free_resources(struct child_config *config)
 	return 0;
 }
 
+/* --- networking: move veth-cont into our netns and configure eth0 --- */
+
+#define VETH_CONT "veth-cont"
+#define CONTAINER_ETH "eth0"
+#define CONTAINER_IP "10.200.1.2/24"
+#define BRIDGE_IP "10.200.1.1"
+
+static int run_ip(char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid == -1) {
+		fprintf(stderr, "fork failed: %m\n");
+		return -1;
+	}
+	if (pid == 0) {
+		execvp("ip", argv);
+		fprintf(stderr, "execvp ip failed: %m\n");
+		_exit(127);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) == -1) {
+		fprintf(stderr, "waitpid failed: %m\n");
+		return -1;
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fprintf(stderr, "ip %s failed\n", argv[1] ? argv[1] : "?");
+		return -1;
+	}
+	return 0;
+}
+
+/* Runs in the child. clone()'s CLONE_NEWNET already gave us our own,
+   empty network namespace the moment it returned - but veth-cont still
+   lives in the host's namespace, only setup-net.sh's bridge setup put it
+   there. We can't pull it in ourselves (a namespace can't reach out and
+   claim a device it can't see), so we signal readiness and wait for the
+   parent - still in the host's netns - to move it in for us. This must
+   run before mounts() pivots the filesystem away from the host, since it
+   execs the *host's* /sbin/ip; it deliberately runs before capabilities()
+   and syscalls() too, though neither would actually block it (see the
+   comment on handle_child_network() below). */
+int network(struct child_config *config)
+{
+	fprintf(stderr, "=> waiting for veth-cont to be moved into our netns...");
+	int ready = 1;
+	if (write(config->fd, &ready, sizeof(ready)) != sizeof(ready)) {
+		fprintf(stderr, "couldn't write: %m\n");
+		return -1;
+	}
+	int result = -1;
+	if (read(config->fd, &result, sizeof(result)) != sizeof(result)) {
+		fprintf(stderr, "couldn't read: %m\n");
+		return -1;
+	}
+	if (result) {
+		fprintf(stderr, "parent failed to move it in.\n");
+		return -1;
+	}
+	fprintf(stderr, "done.\n");
+
+	fprintf(stderr, "=> configuring %s (%s via %s)...", CONTAINER_ETH, CONTAINER_IP, BRIDGE_IP);
+	if (run_ip((char *[]){ "ip", "link", "set", VETH_CONT, "name", CONTAINER_ETH, NULL })
+	    || run_ip((char *[]){ "ip", "link", "set", CONTAINER_ETH, "up", NULL })
+	    || run_ip((char *[]){ "ip", "addr", "add", CONTAINER_IP, "dev", CONTAINER_ETH, NULL })
+	    || run_ip((char *[]){ "ip", "route", "add", "default", "via", BRIDGE_IP, NULL })) {
+		fprintf(stderr, "failed.\n");
+		return -1;
+	}
+	fprintf(stderr, "done.\n");
+
+	/* net.ipv4.ping_group_range is per-netns and starts disabled, so it
+	   has to be set from inside this netns - and it has to happen here,
+	   before userns() remaps us into a nested user namespace. Writing it
+	   needs CAP_NET_ADMIN checked against this netns's owning user
+	   namespace, which is still true of our current (real, unmapped)
+	   credentials right now; after userns() we're in a *child* user
+	   namespace, which can never gain privilege over a namespace owned by
+	   its own parent (the same reason raw ICMP sockets need CAP_NET_RAW
+	   checked the same way). Setting this lets ping use an unprivileged
+	   SOCK_DGRAM ICMP socket instead of SOCK_RAW, sidestepping that
+	   entirely for every GID. */
+	fprintf(stderr, "=> allowing unprivileged ping (net.ipv4.ping_group_range)...");
+	int ping_range_fd = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+	if (ping_range_fd == -1) {
+		fprintf(stderr, "failed: %m\n");
+		return -1;
+	}
+	if (dprintf(ping_range_fd, "0 2147483647") == -1) {
+		fprintf(stderr, "failed: %m\n");
+		close(ping_range_fd);
+		return -1;
+	}
+	close(ping_range_fd);
+	fprintf(stderr, "done.\n");
+	return 0;
+}
+
+/* Runs in the parent, which never left the host's network namespace -
+   clone()'s CLONE_NEWNET only put the *child* into a new one. Moving a
+   link into another netns (RTM_NEWLINK with IFLA_NET_NS_PID) requires
+   CAP_NET_ADMIN in the namespace that currently holds the device, i.e.
+   the host's, which the parent still fully has since it never calls
+   capabilities() or syscalls() at all - those only ever run inside the
+   child. */
+int handle_child_network(pid_t child_pid, int fd)
+{
+	int ready = -1;
+	if (read(fd, &ready, sizeof(ready)) != sizeof(ready)) {
+		fprintf(stderr, "couldn't read from child!\n");
+		return -1;
+	}
+
+	char pid_str[32] = {0};
+	snprintf(pid_str, sizeof(pid_str), "%d", child_pid);
+
+	fprintf(stderr, "=> moving %s into the container's network namespace...", VETH_CONT);
+	int result = run_ip((char *[]){ "ip", "link", "set", VETH_CONT, "netns", pid_str, NULL });
+	fprintf(stderr, result ? "failed.\n" : "done.\n");
+
+	if (write(fd, &result, sizeof(result)) != sizeof(result)) {
+		fprintf(stderr, "couldn't write: %m\n");
+		return -1;
+	}
+	return result;
+}
+
 int userns(struct child_config *config)
 {
 	fprintf(stderr, "=> trying a user namespace...");
@@ -424,6 +550,7 @@ int child(void *arg)
 {
 	struct child_config *config = arg;
 	if (sethostname(config->hostname, strlen(config->hostname))
+	    || network(config)
 	    || mounts(config)
 	    || userns(config)
 	    || capabilities()
@@ -517,6 +644,10 @@ finish_options:
 
 	close(sockets[1]);
 	sockets[1] = 0;
+	if (handle_child_network(child_pid, sockets[0])) {
+		err = 1;
+		goto kill_and_finish_child;
+	}
 	if (handle_child_uid_map(child_pid, sockets[0])) {
 		err = 1;
 		goto kill_and_finish_child;
